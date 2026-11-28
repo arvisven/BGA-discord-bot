@@ -53,11 +53,17 @@ async def process_new_game(bot, user, new_game):
         try:
             game_id = new_game["game_id"]
             game_url = new_game["full_url"]
-            game_name, active_player_id = await webscraper.get_game_info(game_url)
+            game_info = await webscraper.get_game_info(game_url)
+            if game_info is None:
+                logging.error(f"Could not fetch game info for {game_url}")
+                return
+            game_name, active_player_id = game_info
             game_obj = database.insertGameData(
                 game_id, game_url, game_name, active_player_id, user.discord_id
             )
             await messageController.notify_new_game_monitored(bot, game_obj)
+            if str(active_player_id) == str(user.bga_id):
+                await messageController.notifyer(bot, active_player_id, game_id)
         except Exception as e:
             logging.error(f"Error inserting new game {new_game}: {e}")
 
@@ -79,7 +85,7 @@ async def process_game(bot, game):
         logging.info("No active player ID found. Checking if the game has ended")
         if await webscraper.check_if_game_ended(game.url):
             logging.info("Game results list found, removing game from monitoring")
-            messageController.notify_game_removed(bot, game)
+            await messageController.notify_game_removed(bot, game)
             database.deleteGameData(game.id)
 
         else:

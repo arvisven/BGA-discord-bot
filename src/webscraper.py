@@ -3,7 +3,7 @@ import requests
 import re
 from . import utils
 from playwright.async_api import async_playwright
-from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 BASE_URL = "https://boardgamearena.com"
 
@@ -11,53 +11,35 @@ BASE_URL = "https://boardgamearena.com"
 async def get_current_table_ids(player_id: str):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-
         page = await browser.new_page()
-        await page.goto(
-            f"{BASE_URL}/playertables?player={player_id}",
-            wait_until="networkidle",
-        )
-        await page.wait_for_selector(".bga-table-list-item__background")
 
-        table_links = await page.eval_on_selector_all(
-            'div.bga-table-list-item__background a[href*="?table="]',
-            "els => els.map(el => el.href)",
-        )
-
-        table_ids = list(
-            {
-                match.group(1)
-                for link in table_links
-                if (match := re.search(r"table=(\d+)", link))
-            }
-        )
-        await page.close()
-
-        results = []
-
-        for game_id in table_ids:
-            new_page = await browser.new_page()
-            await new_page.goto(
-                f"{BASE_URL}/table?table={game_id}",
+        async with page.expect_response(
+            lambda response: "tablemanager" in response.url
+            and "tableinfos.html" in response.url
+        ) as response_info:
+            await page.goto(
+                f"{BASE_URL}/playertables?player={player_id}",
                 wait_until="networkidle",
             )
 
-            element = await new_page.query_selector("a#view_end_btn")
-            if element is not None:
-                href_value = await element.get_attribute("href")
-                full_url = urljoin(BASE_URL, href_value)
-            else:
-                full_url = None
-
-            results.append({"game_id": game_id, "full_url": full_url})
-            await new_page.close()
-
+        payload = await (await response_info.value).json()
         await browser.close()
-        return results
+
+        if payload.get("status") != 1:
+            return []
+
+        return [
+            {
+                "game_id": game_id,
+                "full_url": f"{BASE_URL}/{table['gameserver']}/{table['game_name']}?table={game_id}",
+            }
+            for game_id, table in payload["data"]["tables"].items()
+            if table.get("status") in ("play", "asyncplay")
+        ]
 
 
 async def fetch_active_player(url):
-    r = requests.get(url).text
+    r = requests.get(url, timeout=30).text
 
     pattern = re.compile(r'"active_player":"(\d+)"')
     result = pattern.search(r)
@@ -68,20 +50,16 @@ async def fetch_active_player(url):
 
 
 async def check_if_game_ended(url):
-    r = requests.get(url).text
-    # Checking if ° is in the text, this occurs when a list of results is avaiable or if the game is abandoned
-    match = re.search(r"°", r)
-
-    if match:
-        return True
-    else:
-        return False
+    r = requests.get(url, timeout=30)
+    # In-progress games stay on /{gameserver}/{game_name}.
+    # Finished and abandoned games redirect to /table?table=...
+    return urlparse(r.url).path == "/table"
 
 
 async def get_game_info(url):
-    r = requests.get(url).text
+    r = requests.get(url, timeout=30).text
 
-    game_name = re.search(r'completesetup\([^,]+,\s*("[^"]+")', r)
+    game_name = re.search(r'completesetup\([^,]+,\s*"([^"]+)"', r)
     active_player_id_pattern = re.compile(r'"active_player":"(\d+)"')
     result_active_player_id = active_player_id_pattern.search(r)
 
